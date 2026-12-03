@@ -1,0 +1,7 @@
+services:
+  web:
+    build: .
+    image: olympic-participation-tracker
+    ports:
+      - "80:80"
+    restart: unless-stopped
