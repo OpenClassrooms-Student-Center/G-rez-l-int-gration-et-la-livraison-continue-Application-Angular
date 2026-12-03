@@ -78,3 +78,91 @@ jobs:
           name: test-results
           path: test-results/
           if-no-files-found: error
+  build:
+  name: Build & Push Docker
+  runs-on: ubuntu-latest
+  needs: test
+
+  permissions:
+    contents: read
+    packages: write
+
+  env:
+    REGISTRY: ghcr.io
+    IMAGE_NAME: ${{ github.repository }}
+
+  steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Détection du type de projet
+      id: detect
+      run: |
+        if [ -f angular.json ]; then
+          echo "type=angular" >> "$GITHUB_OUTPUT"
+          echo "port=80" >> "$GITHUB_OUTPUT"
+          echo "health_path=/" >> "$GITHUB_OUTPUT"
+        elif [ -f build.gradle ] || [ -f build.gradle.kts ]; then
+          echo "type=spring" >> "$GITHUB_OUTPUT"
+          echo "port=8080" >> "$GITHUB_OUTPUT"
+          echo "health_path=/" >> "$GITHUB_OUTPUT"
+        else
+          echo "Type de projet non reconnu" >&2
+          exit 1
+        fi
+
+    - name: Setup Docker Buildx
+      uses: docker/setup-buildx-action@v3
+
+    - name: Login ghcr.io
+      if: github.event_name == 'push'
+      uses: docker/login-action@v3
+      with:
+        registry: ${{ env.REGISTRY }}
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
+    - name: Tags et labels
+      id: meta
+      uses: docker/metadata-action@v5
+      with:
+        images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+        tags: |
+          type=ref,event=branch
+          type=ref,event=branch,suffix=-{{sha}}
+          type=ref,event=pr
+          type=sha,format=short
+
+    - name: Build (chargé en local pour validation)
+      uses: docker/build-push-action@v6
+      with:
+        context: .
+        load: true
+        tags: local-test:ci
+        cache-from: type=gha
+        cache-to: type=gha,mode=max
+
+    - name: Vérifier que l'image démarre
+      run: |
+        docker run -d --name app-test -p 8081:${{ steps.detect.outputs.port }} local-test:ci
+        for i in $(seq 1 20); do
+          if [ "$(docker inspect -f '{{.State.Running}}' app-test)" != "true" ]; then
+            echo "Le conteneur s'est arrêté"; docker logs app-test; exit 1
+          fi
+          code=$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:8081${{ steps.detect.outputs.health_path }}" || true)
+          echo "Tentative $i : HTTP $code"
+          if [ "$code" != "000" ]; then exit 0; fi
+          sleep 3
+        done
+        docker logs app-test
+        exit 1
+
+    - name: Build & Push
+      if: github.event_name == 'push'
+      uses: docker/build-push-action@v6
+      with:
+        context: .
+        push: true
+        tags: ${{ steps.meta.outputs.tags }}
+        labels: ${{ steps.meta.outputs.labels }}
+        cache-from: type=gha
